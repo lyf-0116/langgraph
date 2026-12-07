@@ -363,6 +363,8 @@ def prepare_next_tasks(
     updated_channels: set[str] | None = None,
     retry_policy: Sequence[RetryPolicy] = (),
     cache_policy: Literal[None] = None,
+    visible_step: int | None = None,
+    visible_stop: int | None = None,
 ) -> dict[str, PregelTask]: ...
 
 
@@ -385,6 +387,8 @@ def prepare_next_tasks(
     updated_channels: set[str] | None = None,
     retry_policy: Sequence[RetryPolicy] = (),
     cache_policy: CachePolicy | None = None,
+    visible_step: int | None = None,
+    visible_stop: int | None = None,
 ) -> dict[str, PregelExecutableTask]: ...
 
 
@@ -406,6 +410,8 @@ def prepare_next_tasks(
     updated_channels: set[str] | None = None,
     retry_policy: Sequence[RetryPolicy] = (),
     cache_policy: CachePolicy | None = None,
+    visible_step: int | None = None,
+    visible_stop: int | None = None,
 ) -> dict[str, PregelTask] | dict[str, PregelExecutableTask]:
     """Prepare the set of tasks that will make up the next Pregel step.
 
@@ -461,6 +467,8 @@ def prepare_next_tasks(
                 input_cache=input_cache,
                 cache_policy=cache_policy,
                 retry_policy=retry_policy,
+                visible_step=visible_step,
+                visible_stop=visible_stop,
             ):
                 tasks.append(task)
 
@@ -507,6 +515,8 @@ def prepare_next_tasks(
             input_cache=input_cache,
             cache_policy=cache_policy,
             retry_policy=retry_policy,
+            visible_step=visible_step,
+            visible_stop=visible_stop,
         ):
             tasks.append(task)
     return {t.id: t for t in tasks}
@@ -541,12 +551,19 @@ def prepare_single_task(
     input_cache: dict[INPUT_CACHE_KEY_TYPE, Any] | None = None,
     cache_policy: CachePolicy | None = None,
     retry_policy: Sequence[RetryPolicy] = (),
+    visible_step: int | None = None,
+    visible_stop: int | None = None,
 ) -> None | PregelTask | PregelExecutableTask:
     """Prepares a single task for the next Pregel step, given a task path, which
     uniquely identifies a PUSH or PULL task within the graph."""
     configurable = config.get(CONF, {})
     parent_ns = configurable.get(CONFIG_KEY_CHECKPOINT_NS, "")
     task_id_func = _xxhash_str if checkpoint["v"] > 1 else _uuid5_str
+    # `step` is the thread-wide checkpoint sequence and stays part of the
+    # task id; the visible step only overrides the number exposed to the node
+    # (metadata + managed values) so each invocation counts from its own run.
+    meta_step = step if visible_step is None else visible_step
+    meta_stop = stop if visible_stop is None else visible_stop
 
     if task_path[0] == PUSH and isinstance(task_path[-1], Call):
         return prepare_push_task_functional(
@@ -628,8 +645,8 @@ def prepare_single_task(
                 task_id,
                 task_checkpoint_ns,
                 config[CONF].get(CONFIG_KEY_RESUME_MAP),
-                step,
-                stop,
+                meta_step,
+                meta_stop,
             )
             # create task input
             try:
@@ -650,7 +667,7 @@ def prepare_single_task(
                 raise
 
             metadata = {
-                "langgraph_step": step,
+                "langgraph_step": meta_step,
                 "langgraph_node": name,
                 "langgraph_triggers": triggers,
                 "langgraph_path": task_path[:3],

@@ -354,6 +354,17 @@ class PregelLoop:
         self.store = store
         self.step = 0
         self.stop = 0
+        # Per-invocation, node-visible step accounting. `step`/`stop` remain
+        # the thread-wide checkpoint sequence: they feed task ids, checkpoint
+        # metadata and the state-snapshot matching of pending writes. The
+        # run-visible values below reset on every invocation and drive the
+        # recursion guard plus the step exposed to nodes (`langgraph_step`,
+        # `RemainingSteps`/`IsLastStep`), so each turn of a long-lived thread
+        # gets the full recursion budget and run-local step numbering.
+        self.run_stop = 0
+        self._run_is_resuming = False
+        self._run_first_cum_step: int | None = None
+        self._current_guard_step = 0
         self.input = input
         self.checkpointer = checkpointer
         self.cache = cache
@@ -675,18 +686,23 @@ class PregelLoop:
             True if more iterations are needed.
         """
 
-        # check if iteration limit is reached
-        if self.step > self.stop:
-            self.status = "out_of_steps"
-            # stream the checkpoint the last step saved, as a tick that runs would
-            self._prepare_tasks_and_emit_checkpoint()
-            return False
-
+        # Prepare the next superstep's tasks first. This also streams the
+        # checkpoint the previous step saved, exactly as a tick that runs
+        # would, including on the stop paths below.
         self._prepare_tasks_and_emit_checkpoint()
 
         # if no more tasks, we're done
         if not self.tasks:
             self.status = "done"
+            return False
+
+        # The budget is per invocation (the run-local guard step), not the
+        # thread-wide checkpoint sequence. Check after preparing tasks so a
+        # graph that reaches its stop condition on the last allowed step
+        # finishes instead of raising; when work remains at or past the
+        # limit, stop before that work runs.
+        if self._current_guard_step >= self.run_stop:
+            self.status = "out_of_steps"
             return False
 
         # if there are pending writes from a previous loop, apply them
@@ -796,7 +812,31 @@ class PregelLoop:
         # unset resuming flag
         self.config[CONF].pop(CONFIG_KEY_RESUMING, None)
 
+    def _run_local_step(self) -> int:
+        """Run-local index of the tick currently being prepared.
+
+        The identity step ``self.step`` is the thread-wide checkpoint
+        sequence that also feeds task ids and state-snapshot matching. The
+        recursion budget is per invocation, so map that sequence onto a
+        run-local index: a fresh/new-input run counts the hidden
+        ``__start__`` tick as 0 (the first user node is therefore 1), while
+        a resume's first tick already runs the interrupted task and is
+        numbered 1.
+        """
+        if self._run_first_cum_step is None:
+            self._run_first_cum_step = self.step
+        resume_offset = 1 if self._run_is_resuming else 0
+        return self.step - self._run_first_cum_step + resume_offset
+
     def _prepare_tasks_and_emit_checkpoint(self) -> None:
+        run_step = self._run_local_step()
+        self._current_guard_step = run_step
+        # Only interrupt/resume turns renumber the step exposed to nodes.
+        # Fresh runs and new-input runs on an existing thread keep the
+        # thread-wide `langgraph_step` contract (e.g. functional entrypoint
+        # re-invocations assert the cumulative step).
+        visible_step = run_step if self._run_is_resuming else None
+        visible_stop = self.run_stop if self._run_is_resuming else None
         self.tasks = prepare_next_tasks(
             self.checkpoint,
             self.checkpoint_pending_writes,
@@ -814,6 +854,8 @@ class PregelLoop:
             updated_channels=self.updated_channels,
             retry_policy=self.retry_policy,
             cache_policy=self.cache_policy,
+            visible_step=visible_step,
+            visible_stop=visible_stop,
         )
 
         # produce debug output
@@ -973,6 +1015,16 @@ class PregelLoop:
                 ),
             )
         )
+
+        # Reset the per-invocation visible accounting. `self.step`/`self.stop`
+        # keep the thread-wide checkpoint sequence seeded from persisted
+        # metadata; the visible counters start fresh for every invoke/resume
+        # so a long-lived thread with many turns and interrupt/resume cycles
+        # always gets the full recursion_limit and run-local step numbers.
+        self.run_stop = self.config["recursion_limit"]
+        self._run_is_resuming = is_resuming
+        self._run_first_cum_step = None
+        self._current_guard_step = 0
 
         # When replaying from a specific checkpoint, drop cached RESUME
         # writes so that interrupt() calls re-fire instead of returning
